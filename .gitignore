@@ -1,0 +1,14 @@
+# C++ 编译产物
+build/
+*.so
+*.o
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 第三方库 (我们不应该把 Eigen 库上传)
+vendor/
+
+# macOS 系统文件
+.DS_Store
