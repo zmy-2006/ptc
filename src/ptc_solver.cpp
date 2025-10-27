@@ -1,8 +1,9 @@
 /*
  * src/ptc_solver.cpp
  * 包含 PTC 核心逻辑和 Pybind11 绑定。
- * 依赖: Eigen 3, Pybind11
+ * [!! 已更新 - 支持暖启动 (Warm-Start) !!]
  */
+
 #include <omp.h>
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
@@ -12,32 +13,25 @@
 #include <stdexcept>
 #include <chrono>
 
-// Pybind11 头文件
-// Pybind11 头文件
-// ... 其他 include ...
+// [!! 新增 !!] 包含 <optional> 和 <utility>
+#include <optional> // 用于可选的 lambda_0
+#include <utility>  // 用于 std::pair
 
 // Pybind11 头文件
 #include <pybind11/pybind11.h>
-#include <pybind11/eigen.h>   // 这个头文件包含了稠密和稀疏 Eigen 转换
-// #include <pybind11/eigen/sparse.h> // <-- 已删除或注释掉
-#include <pybind11/stl.h>   // 用于 std::vector 等 (如果需要)
+#include <pybind11/eigen.h>
+#include <pybind11/stl.h> 
+// [!! 新增 !!] 包含 <optional> 绑定
+
 
 namespace py = pybind11;
 
-// ... 后续代码 ...
-
 // 使用 Eigen 库的类型
-typedef Eigen::SparseMatrix<double> SpMat; // 稀疏矩阵类型 (列主序 CSC)
-typedef Eigen::VectorXd Vec;            // 稠密向量类型
+typedef Eigen::SparseMatrix<double> SpMat;
+typedef Eigen::VectorXd Vec;
 
 // --- 辅助函数 ---
-
-/**
- * @brief (论文 Eq. 10 / MATLAB g_ptc) 截断函数 phi (逐元素 min)
- */
 inline Vec truncate(const Vec& z, const Vec& b_ineq) {
-    // 使用 Eigen 3.4+ 的 cwiseMin
-    // 如果您使用的是 Eigen < 3.4，需要用 for 循环实现
     return z.cwiseMin(b_ineq);
 }
 
@@ -45,9 +39,13 @@ inline Vec truncate(const Vec& z, const Vec& b_ineq) {
 
 /**
  * @brief (内部) 求解稀疏 QP 问题 (H, c, C, p, D, q) 使用 PTC 算法。
+ * [!! 已修改 !!] 
+ * 1. 接受一个可选的 lambda_0_opt 用于暖启动。
+ * 2. 返回一个 (y_opt, lambda_opt) 对。
  */
-Vec solve_ptc_sparse_internal(
+std::pair<Vec, Vec> solve_ptc_sparse_internal(
     const SpMat& H, const Vec& c, const SpMat& C, const Vec& p, const SpMat& D, const Vec& q,
+    const std::optional<Vec>& lambda_0_opt, // <-- [!! 修改 !!]
     double beta, double T_ode, double h_init, double h_max,
     double atol_ode, double rtol_ode, double prim_inf_atol,
     int max_rk_iter)
@@ -74,7 +72,7 @@ Vec solve_ptc_sparse_internal(
     if (solver_H.info() != Eigen::Success) throw std::runtime_error("C++ PTC Error: 求解 H_inv_c 失败");
     Vec tmp_vec_for_X = C * H_inv_c + p;
     Vec X_inv_tmp_vec = solver_X.solve(tmp_vec_for_X);
-    if (solver_X.info() != Eigen::Success) throw std::runtime_error("C++ PTC Error: 求解 X_inv_tmp_vec 失败");
+    if (solver_H.info() != Eigen::Success) throw std::runtime_error("C++ PTC Error: 求解 X_inv_tmp_vec 失败");
     Vec hp_part = Ct * X_inv_tmp_vec - c;
     Vec hp = solver_H.solve(hp_part);
     if (solver_H.info() != Eigen::Success) throw std::runtime_error("C++ PTC Error: 求解 hp 失败");
@@ -84,17 +82,26 @@ Vec solve_ptc_sparse_internal(
     if (solver_H.info() != Eigen::Success) throw std::runtime_error("C++ PTC Error: 求解 H_inv_Dt 失败");
     SpMat C_H_inv_Dt = C * H_inv_Dt;
     SpMat X_inv_C_H_inv_Dt = solver_X.solve(C_H_inv_Dt);
-    if (solver_X.info() != Eigen::Success) throw std::runtime_error("C++ PTC Error: 求解 X_inv_C_H_inv_Dt 失败");
+    if (solver_H.info() != Eigen::Success) throw std::runtime_error("C++ PTC Error: 求解 X_inv_C_H_inv_Dt 失败");
     SpMat M1 = D * H_inv_Dt - (D * H_inv_Ct) * X_inv_C_H_inv_Dt;
     Vec m2 = D * hp;
     SpMat Gp_Dt = H_inv_Dt - H_inv_Ct * X_inv_C_H_inv_Dt;
 
     // === 阶段 2: ODE 积分 (RK23) ===
     double t_ode = 0.0;
-    Vec lambda_vec = Vec::Zero(q.size());
+    
+    // [!! 修改 !!] 检查 lambda_0_opt 是否有效
+    Vec lambda_vec;
+    int ineq_size = q.size();
+    if (lambda_0_opt.has_value() && lambda_0_opt->size() == ineq_size) {
+        lambda_vec = *lambda_0_opt; // 暖启动
+    } else {
+        lambda_vec = Vec::Zero(ineq_size); // 冷启动
+    }
+
     double h = h_init;
     int rk_iter = 0;
-    int ineq_size = q.size(); 
+    
     Vec k1(ineq_size), k2(ineq_size), k3(ineq_size), k4(ineq_size);
     Vec lambda_next(ineq_size);
     Vec z_k1(ineq_size);
@@ -102,6 +109,8 @@ Vec solve_ptc_sparse_internal(
 
     z_k1 = M1 * lambda_vec + m2;
     k1 = beta * (truncate(z_k1, q) - z_k1);
+
+    z_next = z_k1; // 防御性初始化
 
     while (t_ode < T_ode && rk_iter < max_rk_iter) {
         rk_iter++;
@@ -148,47 +157,45 @@ Vec solve_ptc_sparse_internal(
     }
 
     if (rk_iter >= max_rk_iter) {
-         std::cerr << "C++ PTC Warning: Maximum RK iterations (" << max_rk_iter << ") reached." << std::endl;
+         // std::cerr << "C++ PTC Warning: Maximum RK iterations (" << max_rk_iter << ") reached." << std::endl;
     }
      if (t_ode >= T_ode && (z_next - truncate(z_next, q)).lpNorm<Eigen::Infinity>() > prim_inf_atol) {
-        std::cerr << "C++ PTC Warning: Maximum integration time (T_ode=" << T_ode << ") reached before convergence." << std::endl;
+        // std::cerr << "C++ PTC Warning: Maximum integration time (T_ode=" << T_ode << ") reached before convergence." << std::endl;
      }
 
     // === 阶段 3: 解恢复 (论文 Eq. 12a) ===
-    Vec lambda_opt = lambda_vec;
-    Vec y_opt = Gp_Dt * lambda_opt + hp;
+    Vec y_opt = Gp_Dt * lambda_vec + hp;
 
-    return y_opt;
+    // [!! 修改 !!] 返回 y_opt 和 lambda_vec
+    return std::make_pair(y_opt, lambda_vec);
 }
 
 
 // --- Pybind11 模块定义 ---
-// 模块名 "ptc_solver" 将是 `import ptc_solver` 中的名字
 PYBIND11_MODULE(ptc_solver, m) {
-    m.doc() = "C++ accelerated PTC solver for sparse MPC"; // 模块文档
+    m.doc() = "C++ accelerated PTC solver for sparse MPC";
 
-    // 定义 "solve" 函数，暴露给 Python
+    // [!! 修改 !!] 定义 "solve" 函数，使其接受 lambda_0 并返回 (y_opt, lambda_opt)
     m.def("solve",
-        // 使用 Lambda 函数处理默认参数和类型转换
         [](const SpMat& H, const Vec& c, const SpMat& C, const Vec& p, const SpMat& D, const Vec& q,
+           std::optional<Vec> lambda_0, // <-- [!! 修改 !!]
            double beta = 1e2, double T_ode = 1e4, double h_init = 1.0, double h_max = 1e3,
            double atol_ode = 1e-2, double rtol_ode = 1e-2, double prim_inf_atol = 1e-4,
-           int max_rk_iter = 10000) -> Vec // 明确返回类型为 Eigen::VectorXd
+           int max_rk_iter = 10000) -> std::pair<Vec, Vec> // <-- [!! 修改 !!]
         {
-            // 直接调用内部 C++ 函数
-            return solve_ptc_sparse_internal(H, c, C, p, D, q, beta, T_ode, h_init, h_max,
+            return solve_ptc_sparse_internal(H, c, C, p, D, q, lambda_0, beta, T_ode, h_init, h_max,
                                              atol_ode, rtol_ode, prim_inf_atol, max_rk_iter);
         },
-        "Solves the sparse QP problem using PTC (H, c, C, p, D, q)", // 函数文档
-        // 定义 Python 端的关键字参数 (kwargs) 和默认值
+        "Solves the sparse QP problem using PTC (H, c, C, p, D, q)",
         py::arg("H"), py::arg("c"), py::arg("C"), py::arg("p"), py::arg("D"), py::arg("q"),
+        py::arg("lambda_0") = py::none(), // <-- [!! 修改 !!] 默认值为 None
         py::arg("beta") = 1e2,
         py::arg("T_ode") = 1e4,
         py::arg("h_init") = 1.0,
         py::arg("h_max") = 1e3,
         py::arg("atol_ode") = 1e-2,
         py::arg("rtol_ode") = 1e-2,
-        py::arg("prim_inf_atol") = 1e-3,
+        py::arg("prim_inf_atol") = 1e-4, // 保持 1e-4 容差
         py::arg("max_rk_iter") = 10000
     );
 }
